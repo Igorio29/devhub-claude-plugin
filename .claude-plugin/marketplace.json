@@ -1,0 +1,12 @@
+{
+  "name": "devhub",
+  "owner": { "name": "Igor Farias" },
+  "metadata": { "description": "Plugins do DevHub para o Claude Code" },
+  "plugins": [
+    {
+      "name": "devhub",
+      "source": "./plugins/devhub",
+      "description": "Opera o DevHub (projetos, issues, MRs/PRs, pipelines e code review) direto do Claude, sem navegador"
+    }
+  ]
+}

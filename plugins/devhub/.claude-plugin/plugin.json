@@ -1,0 +1,8 @@
+{
+  "name": "devhub",
+  "version": "1.1.0",
+  "description": "Opera o DevHub (projetos, issues, MRs/PRs, pipelines e code review) direto do Claude, sem navegador",
+  "author": { "name": "Igor Farias" },
+  "homepage": "https://github.com/Igorio29/devhub-claude-plugin",
+  "license": "MIT"
+}
