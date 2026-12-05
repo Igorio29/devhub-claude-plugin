@@ -144,27 +144,49 @@ tool("devhub_github_installations", "Lista as instalações do GitHub App (neces
 
 tool(
   "devhub_list_projects",
-  "Lista projetos. GitLab: todos os projetos do usuário. GitHub: repositórios de uma instalação (installation_id obrigatório).",
+  "Lista projetos. GitLab: projetos dos quais o usuário é membro (type=membership) ou dono (type=owned), com campos resumidos. GitHub: repositórios de uma instalação (installation_id obrigatório).",
   {
     provider,
     installation_id: z.number().int().optional(),
     page: z.number().int().optional().describe("GitHub"),
-    search: z.string().optional().describe("Filtra pelo nome (feito localmente)"),
+    type: z
+      .enum(["membership", "owned"])
+      .default("membership")
+      .describe("GitLab: membership = projetos em que é membro; owned = só os seus"),
+    search: z.string().optional().describe("Filtra por nome/caminho"),
+    full: z.boolean().optional().describe("GitLab: devolve todos os campos em vez do resumo"),
   },
-  async ({ provider: p, installation_id, page, search }) => {
+  async ({ provider: p, installation_id, page, type, search, full }) => {
+    // Sem type o backend repassa /api/v4/projects sem filtro e o GitLab devolve
+    // projetos públicos aleatórios. search também vai na query (para quando o
+    // backend passar a repassá-lo), mas o filtro local abaixo continua valendo.
     let items =
       p === "github"
         ? await request("GET", "/v2/projects", { query: { installation_id, page } })
-        : await request("GET", "/projects");
-    const list = Array.isArray(items) ? items : Array.isArray(items?.data) ? items.data : null;
-    if (search && list) {
+        : await request("GET", "/projects", { query: { type, search } });
+    let list = Array.isArray(items) ? items : Array.isArray(items?.data) ? items.data : null;
+    if (!list) return items;
+    if (search) {
       const q = search.toLowerCase();
-      const filtered = list.filter((x) => JSON.stringify([x.name, x.full_name, x.path_with_namespace]).toLowerCase().includes(q));
-      return Array.isArray(items) ? filtered : { ...items, data: filtered };
+      list = list.filter((x) =>
+        JSON.stringify([x.name, x.full_name, x.path, x.path_with_namespace]).toLowerCase().includes(q)
+      );
     }
-    return items;
+    if (p !== "github" && !full) list = list.map(summarizeGitlabProject);
+    return Array.isArray(items) ? list : { ...items, data: list };
   }
 );
+
+function summarizeGitlabProject(x) {
+  return {
+    id: x.id,
+    name: x.name,
+    path_with_namespace: x.path_with_namespace,
+    web_url: x.web_url,
+    default_branch: x.default_branch,
+    last_activity_at: x.last_activity_at,
+  };
+}
 
 tool("devhub_get_project", "Detalhes de um projeto.", { provider, project_id: projectId }, ({ provider: p, project_id }) =>
   request("GET", base(p, project_id))
