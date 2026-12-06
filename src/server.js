@@ -91,7 +91,7 @@ function format(data) {
   return { content: [{ type: "text", text }] };
 }
 
-const server = new McpServer({ name: "devhub", version: "1.3.0" });
+const server = new McpServer({ name: "devhub", version: "1.3.1" });
 
 function tool(name, description, shape, handler) {
   server.registerTool(name, { description, inputSchema: shape }, async (args) => {
