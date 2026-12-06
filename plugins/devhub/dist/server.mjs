@@ -21631,7 +21631,7 @@ function format(data) {
   }
   return { content: [{ type: "text", text }] };
 }
-var server = new McpServer({ name: "devhub", version: "1.2.0" });
+var server = new McpServer({ name: "devhub", version: "1.3.0" });
 function tool(name, description, shape, handler) {
   server.registerTool(name, { description, inputSchema: shape }, async (args) => {
     try {
@@ -21775,27 +21775,28 @@ tool(
     full: external_exports.boolean().optional().describe("Devolve todos os campos, incluindo a descri\xE7\xE3o")
   },
   async ({ provider: p, project_id, state, labels, assignee, search, full }) => {
+    let who;
+    if (assignee) who = assignee.trim().toLowerCase() === "me" ? await gitlabMe(p) : { username: assignee.trim() };
+    const wanted = state === "open" ? "opened" : state;
     let items;
     if (p === "github") {
       const s = state === "opened" ? "open" : state;
       items = await request("GET", `${base(p, project_id)}/issues`, { query: { state: s, labels } });
     } else {
-      items = await request("GET", `/projects/${project_id}/issues`);
+      items = await request("GET", `/projects/${project_id}/issues`, {
+        query: gitlabIssueQuery({ state: wanted, labels, who, search })
+      });
     }
     let list = listOf(items);
     if (!list) return items;
     if (p !== "github") {
-      const wanted = state === "open" ? "opened" : state;
       if (wanted && wanted !== "all") list = list.filter((i) => i.state === wanted);
       if (labels) {
         const need = labels.split(",").map((l) => l.trim()).filter(Boolean);
         list = list.filter((i) => need.every((l) => labelNames(i).includes(l)));
       }
     }
-    if (assignee) {
-      const who = assignee.trim().toLowerCase() === "me" ? await gitlabMe(p) : { username: assignee.trim() };
-      list = list.filter((i) => isAssignedTo(i, who));
-    }
+    if (who) list = list.filter((i) => isAssignedTo(i, who));
     if (search) list = list.filter((i) => matchesTitle(i, search));
     if (!full) list = list.map(summarizeIssue);
     return Array.isArray(items) ? list : { ...items, data: list };
@@ -21824,7 +21825,8 @@ tool(
     const groups = await mapLimit(projects, 4, async (proj) => {
       let issues;
       try {
-        issues = listOf(await request("GET", `/projects/${proj.id}/issues`)) || [];
+        const query = gitlabIssueQuery({ state, who, search });
+        issues = listOf(await request("GET", `/projects/${proj.id}/issues`, { query })) || [];
       } catch (error2) {
         errors.push({ project_id: proj.id, project: proj.path_with_namespace, error: error2.message });
         return null;
@@ -21843,6 +21845,16 @@ tool(
     });
   }
 );
+function gitlabIssueQuery({ state, labels, who, search }) {
+  return {
+    state: state && state !== "all" ? state : void 0,
+    labels: labels ? labels.split(",").map((l) => l.trim()).filter(Boolean).join(",") : void 0,
+    assignee_username: who?.username,
+    assignee_id: who?.username ? void 0 : who?.id,
+    search,
+    per_page: 100
+  };
+}
 function listOf(items) {
   return Array.isArray(items) ? items : Array.isArray(items?.data) ? items.data : null;
 }
