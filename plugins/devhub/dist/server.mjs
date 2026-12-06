@@ -21631,7 +21631,7 @@ function format(data) {
   }
   return { content: [{ type: "text", text }] };
 }
-var server = new McpServer({ name: "devhub", version: "1.0.0" });
+var server = new McpServer({ name: "devhub", version: "1.2.0" });
 function tool(name, description, shape, handler) {
   server.registerTool(name, { description, inputSchema: shape }, async (args) => {
     try {
@@ -21764,28 +21764,149 @@ tool(
 );
 tool(
   "devhub_list_issues",
-  "Issues do board do projeto.",
+  'Issues do board do projeto, com campos resumidos (sem descri\xE7\xE3o; use full: true ou devhub_get_issue para o resto). Filtros locais: assignee (username ou "me") e search (no t\xEDtulo). Para ver as issues atribu\xEDdas a voc\xEA em todos os projetos, use devhub_my_issues.',
   {
     provider,
     project_id: projectId,
     state: external_exports.enum(["opened", "open", "closed", "all"]).optional(),
-    labels: external_exports.string().optional().describe("Labels separados por v\xEDrgula")
+    labels: external_exports.string().optional().describe("Labels separados por v\xEDrgula"),
+    assignee: external_exports.string().optional().describe('S\xF3 issues atribu\xEDdas a este username (GitLab) ou login (GitHub); "me" = usu\xE1rio logado (GitLab)'),
+    search: external_exports.string().optional().describe("Filtra pelo t\xEDtulo (sem diferenciar mai\xFAsculas)"),
+    full: external_exports.boolean().optional().describe("Devolve todos os campos, incluindo a descri\xE7\xE3o")
   },
-  async ({ provider: p, project_id, state, labels }) => {
+  async ({ provider: p, project_id, state, labels, assignee, search, full }) => {
+    let items;
     if (p === "github") {
       const s = state === "opened" ? "open" : state;
-      return request("GET", `${base(p, project_id)}/issues`, { query: { state: s, labels } });
+      items = await request("GET", `${base(p, project_id)}/issues`, { query: { state: s, labels } });
+    } else {
+      items = await request("GET", `/projects/${project_id}/issues`);
     }
-    let items = await request("GET", `/projects/${project_id}/issues`);
-    const wanted = state === "open" ? "opened" : state;
-    if (Array.isArray(items) && wanted && wanted !== "all") items = items.filter((i) => i.state === wanted);
-    if (Array.isArray(items) && labels) {
-      const need = labels.split(",").map((l) => l.trim()).filter(Boolean);
-      items = items.filter((i) => need.every((l) => (i.labels || []).includes(l)));
+    let list = listOf(items);
+    if (!list) return items;
+    if (p !== "github") {
+      const wanted = state === "open" ? "opened" : state;
+      if (wanted && wanted !== "all") list = list.filter((i) => i.state === wanted);
+      if (labels) {
+        const need = labels.split(",").map((l) => l.trim()).filter(Boolean);
+        list = list.filter((i) => need.every((l) => labelNames(i).includes(l)));
+      }
     }
-    return items;
+    if (assignee) {
+      const who = assignee.trim().toLowerCase() === "me" ? await gitlabMe(p) : { username: assignee.trim() };
+      list = list.filter((i) => isAssignedTo(i, who));
+    }
+    if (search) list = list.filter((i) => matchesTitle(i, search));
+    if (!full) list = list.map(summarizeIssue);
+    return Array.isArray(items) ? list : { ...items, data: list };
   }
 );
+tool(
+  "devhub_my_issues",
+  "Issues atribu\xEDdas ao usu\xE1rio logado em todos os seus projetos GitLab (type=membership), agrupadas por projeto, com campos resumidos. Padr\xE3o: s\xF3 as abertas.",
+  {
+    state: external_exports.enum(["opened", "closed", "all"]).default("opened"),
+    search: external_exports.string().optional().describe("Filtra pelo t\xEDtulo"),
+    project_search: external_exports.string().optional().describe("S\xF3 projetos cujo nome/caminho cont\xE9m este texto"),
+    username: external_exports.string().optional().describe("Username GitLab de quem as issues est\xE3o atribu\xEDdas (padr\xE3o: o usu\xE1rio logado)")
+  },
+  async ({ state, search, project_search, username }) => {
+    const [who, projectsRaw] = await Promise.all([
+      username ? { username: username.trim() } : gitlabMe("gitlab"),
+      request("GET", "/projects", { query: { type: "membership" } })
+    ]);
+    let projects = listOf(projectsRaw) || [];
+    if (project_search) {
+      const q = project_search.toLowerCase();
+      projects = projects.filter((x) => JSON.stringify([x.name, x.path_with_namespace]).toLowerCase().includes(q));
+    }
+    const errors = [];
+    const groups = await mapLimit(projects, 4, async (proj) => {
+      let issues;
+      try {
+        issues = listOf(await request("GET", `/projects/${proj.id}/issues`)) || [];
+      } catch (error2) {
+        errors.push({ project_id: proj.id, project: proj.path_with_namespace, error: error2.message });
+        return null;
+      }
+      const mine = issues.filter((i) => state === "all" || i.state === state).filter((i) => isAssignedTo(i, who)).filter((i) => !search || matchesTitle(i, search)).map(summarizeIssue).sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+      return mine.length ? { project_id: proj.id, project: proj.path_with_namespace, web_url: proj.web_url, issues: mine } : null;
+    });
+    const withIssues = groups.filter(Boolean);
+    return clean({
+      user: who.username ?? who.id,
+      state,
+      projects_checked: projects.length,
+      total: withIssues.reduce((n, g) => n + g.issues.length, 0),
+      projects: withIssues,
+      errors: errors.length ? errors : void 0
+    });
+  }
+);
+function listOf(items) {
+  return Array.isArray(items) ? items : Array.isArray(items?.data) ? items.data : null;
+}
+function labelNames(i) {
+  return (i.labels || []).map((l) => typeof l === "string" ? l : l?.name).filter(Boolean);
+}
+function matchesTitle(i, search) {
+  return String(i.title || "").toLowerCase().includes(search.toLowerCase());
+}
+function isAssignedTo(i, who) {
+  const people = [...i.assignees || [], ...i.assignee ? [i.assignee] : []];
+  const name = who.username?.toLowerCase();
+  return people.some(
+    (a) => who.id !== void 0 && a?.id !== void 0 && String(a.id) === String(who.id) || name && [a?.username, a?.login].some((u) => u && u.toLowerCase() === name)
+  );
+}
+function summarizeIssue(i) {
+  const assignees = [...i.assignees || [], ...i.assignee && !(i.assignees || []).length ? [i.assignee] : []];
+  return clean({
+    iid: i.iid ?? i.number,
+    title: i.title,
+    state: i.state,
+    labels: labelNames(i),
+    assignees: assignees.map((a) => a?.username ?? a?.login).filter(Boolean),
+    author: i.author?.username ?? i.user?.login,
+    web_url: i.web_url ?? i.html_url,
+    updated_at: i.updated_at,
+    task_completion_status: i.task_completion_status
+  });
+}
+var gitlabMeCache;
+async function gitlabMe(p) {
+  if (p === "github") {
+    throw new Error('assignee "me" s\xF3 funciona no GitLab; no GitHub informe o seu login.');
+  }
+  if (gitlabMeCache) return gitlabMeCache;
+  const user = await request("GET", "/user");
+  const id = user?.gitlab_id;
+  const username = user?.gitlab_username;
+  if (id || username) return gitlabMeCache = clean({ id, username });
+  const owned = listOf(await request("GET", "/projects", { query: { type: "owned" } })) || [];
+  for (const proj of owned) {
+    if (proj.owner?.id || proj.owner?.username) {
+      return gitlabMeCache = clean({ id: proj.owner.id, username: proj.owner.username });
+    }
+  }
+  const personal = owned.find((proj) => proj.namespace?.kind === "user" && proj.namespace?.path);
+  if (personal) return gitlabMeCache = { username: personal.namespace.path };
+  throw new Error(
+    "N\xE3o consegui descobrir seu usu\xE1rio do GitLab (sem projetos pessoais). Informe o username em assignee/username."
+  );
+}
+async function mapLimit(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
 tool(
   "devhub_get_issue",
   "Uma issue, com coment\xE1rios (notes) e MRs/PRs relacionados.",
