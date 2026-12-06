@@ -21796,7 +21796,10 @@ tool(
         list = list.filter((i) => need.every((l) => labelNames(i).includes(l)));
       }
     }
-    if (who) list = list.filter((i) => isAssignedTo(i, who));
+    if (who) {
+      learnUsername(list, who);
+      list = list.filter((i) => isAssignedTo(i, who));
+    }
     if (search) list = list.filter((i) => matchesTitle(i, search));
     if (!full) list = list.map(summarizeIssue);
     return Array.isArray(items) ? list : { ...items, data: list };
@@ -21831,6 +21834,7 @@ tool(
         errors.push({ project_id: proj.id, project: proj.path_with_namespace, error: error2.message });
         return null;
       }
+      learnUsername(issues, who);
       const mine = issues.filter((i) => state === "all" || i.state === state).filter((i) => isAssignedTo(i, who)).filter((i) => !search || matchesTitle(i, search)).map(summarizeIssue).sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
       return mine.length ? { project_id: proj.id, project: proj.path_with_namespace, web_url: proj.web_url, issues: mine } : null;
     });
@@ -21854,6 +21858,16 @@ function gitlabIssueQuery({ state, labels, who, search }) {
     search,
     per_page: 100
   };
+}
+function learnUsername(issues, who) {
+  if (who.username || who.id === void 0) return;
+  for (const i of issues) {
+    const match = [...i.assignees || [], i.assignee].find((a) => a?.id !== void 0 && String(a.id) === String(who.id));
+    if (match?.username) {
+      who.username = match.username;
+      return;
+    }
+  }
 }
 function listOf(items) {
   return Array.isArray(items) ? items : Array.isArray(items?.data) ? items.data : null;

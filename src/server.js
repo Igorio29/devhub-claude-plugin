@@ -283,7 +283,10 @@ tool(
         list = list.filter((i) => need.every((l) => labelNames(i).includes(l)));
       }
     }
-    if (who) list = list.filter((i) => isAssignedTo(i, who));
+    if (who) {
+      learnUsername(list, who);
+      list = list.filter((i) => isAssignedTo(i, who));
+    }
     if (search) list = list.filter((i) => matchesTitle(i, search));
     if (!full) list = list.map(summarizeIssue);
     return Array.isArray(items) ? list : { ...items, data: list };
@@ -323,6 +326,7 @@ tool(
         errors.push({ project_id: proj.id, project: proj.path_with_namespace, error: error.message });
         return null;
       }
+      learnUsername(issues, who);
       const mine = issues
         .filter((i) => state === "all" || i.state === state)
         .filter((i) => isAssignedTo(i, who))
@@ -357,6 +361,19 @@ function gitlabIssueQuery({ state, labels, who, search }) {
     search,
     per_page: 100,
   };
+}
+
+// Quando só o id do GitLab é conhecido (gitlab_username ainda nulo no /user), aprende
+// o username com os assignees das issues. Altera who, que pode ser o cache de gitlabMe.
+function learnUsername(issues, who) {
+  if (who.username || who.id === undefined) return;
+  for (const i of issues) {
+    const match = [...(i.assignees || []), i.assignee].find((a) => a?.id !== undefined && String(a.id) === String(who.id));
+    if (match?.username) {
+      who.username = match.username;
+      return;
+    }
+  }
 }
 
 function listOf(items) {
