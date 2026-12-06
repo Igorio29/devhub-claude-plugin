@@ -91,7 +91,7 @@ function format(data) {
   return { content: [{ type: "text", text }] };
 }
 
-const server = new McpServer({ name: "devhub", version: "1.0.0" });
+const server = new McpServer({ name: "devhub", version: "1.2.0" });
 
 function tool(name, description, shape, handler) {
   server.registerTool(name, { description, inputSchema: shape }, async (args) => {
@@ -246,29 +246,179 @@ tool(
 
 tool(
   "devhub_list_issues",
-  "Issues do board do projeto.",
+  "Issues do board do projeto, com campos resumidos (sem descrição; use full: true ou devhub_get_issue para o resto). Filtros locais: assignee (username ou \"me\") e search (no título). Para ver as issues atribuídas a você em todos os projetos, use devhub_my_issues.",
   {
     provider,
     project_id: projectId,
     state: z.enum(["opened", "open", "closed", "all"]).optional(),
     labels: z.string().optional().describe("Labels separados por vírgula"),
+    assignee: z
+      .string()
+      .optional()
+      .describe('Só issues atribuídas a este username (GitLab) ou login (GitHub); "me" = usuário logado (GitLab)'),
+    search: z.string().optional().describe("Filtra pelo título (sem diferenciar maiúsculas)"),
+    full: z.boolean().optional().describe("Devolve todos os campos, incluindo a descrição"),
   },
-  async ({ provider: p, project_id, state, labels }) => {
+  async ({ provider: p, project_id, state, labels, assignee, search, full }) => {
+    let items;
     if (p === "github") {
       const s = state === "opened" ? "open" : state;
-      return request("GET", `${base(p, project_id)}/issues`, { query: { state: s, labels } });
+      items = await request("GET", `${base(p, project_id)}/issues`, { query: { state: s, labels } });
+    } else {
+      // O backend GitLab devolve todas as issues (até 100); filtra aqui.
+      items = await request("GET", `/projects/${project_id}/issues`);
     }
-    // O backend GitLab devolve todas as issues; filtra aqui.
-    let items = await request("GET", `/projects/${project_id}/issues`);
-    const wanted = state === "open" ? "opened" : state;
-    if (Array.isArray(items) && wanted && wanted !== "all") items = items.filter((i) => i.state === wanted);
-    if (Array.isArray(items) && labels) {
-      const need = labels.split(",").map((l) => l.trim()).filter(Boolean);
-      items = items.filter((i) => need.every((l) => (i.labels || []).includes(l)));
+    let list = listOf(items);
+    if (!list) return items;
+    if (p !== "github") {
+      const wanted = state === "open" ? "opened" : state;
+      if (wanted && wanted !== "all") list = list.filter((i) => i.state === wanted);
+      if (labels) {
+        const need = labels.split(",").map((l) => l.trim()).filter(Boolean);
+        list = list.filter((i) => need.every((l) => labelNames(i).includes(l)));
+      }
     }
-    return items;
+    if (assignee) {
+      const who = assignee.trim().toLowerCase() === "me" ? await gitlabMe(p) : { username: assignee.trim() };
+      list = list.filter((i) => isAssignedTo(i, who));
+    }
+    if (search) list = list.filter((i) => matchesTitle(i, search));
+    if (!full) list = list.map(summarizeIssue);
+    return Array.isArray(items) ? list : { ...items, data: list };
   }
 );
+
+tool(
+  "devhub_my_issues",
+  "Issues atribuídas ao usuário logado em todos os seus projetos GitLab (type=membership), agrupadas por projeto, com campos resumidos. Padrão: só as abertas.",
+  {
+    state: z.enum(["opened", "closed", "all"]).default("opened"),
+    search: z.string().optional().describe("Filtra pelo título"),
+    project_search: z.string().optional().describe("Só projetos cujo nome/caminho contém este texto"),
+    username: z
+      .string()
+      .optional()
+      .describe("Username GitLab de quem as issues estão atribuídas (padrão: o usuário logado)"),
+  },
+  async ({ state, search, project_search, username }) => {
+    const [who, projectsRaw] = await Promise.all([
+      username ? { username: username.trim() } : gitlabMe("gitlab"),
+      request("GET", "/projects", { query: { type: "membership" } }),
+    ]);
+    let projects = listOf(projectsRaw) || [];
+    if (project_search) {
+      const q = project_search.toLowerCase();
+      projects = projects.filter((x) => JSON.stringify([x.name, x.path_with_namespace]).toLowerCase().includes(q));
+    }
+
+    const errors = [];
+    const groups = await mapLimit(projects, 4, async (proj) => {
+      let issues;
+      try {
+        issues = listOf(await request("GET", `/projects/${proj.id}/issues`)) || [];
+      } catch (error) {
+        errors.push({ project_id: proj.id, project: proj.path_with_namespace, error: error.message });
+        return null;
+      }
+      const mine = issues
+        .filter((i) => state === "all" || i.state === state)
+        .filter((i) => isAssignedTo(i, who))
+        .filter((i) => !search || matchesTitle(i, search))
+        .map(summarizeIssue)
+        .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+      return mine.length
+        ? { project_id: proj.id, project: proj.path_with_namespace, web_url: proj.web_url, issues: mine }
+        : null;
+    });
+
+    const withIssues = groups.filter(Boolean);
+    return clean({
+      user: who.username ?? who.id,
+      state,
+      projects_checked: projects.length,
+      total: withIssues.reduce((n, g) => n + g.issues.length, 0),
+      projects: withIssues,
+      errors: errors.length ? errors : undefined,
+    });
+  }
+);
+
+function listOf(items) {
+  return Array.isArray(items) ? items : Array.isArray(items?.data) ? items.data : null;
+}
+
+function labelNames(i) {
+  return (i.labels || []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean);
+}
+
+function matchesTitle(i, search) {
+  return String(i.title || "").toLowerCase().includes(search.toLowerCase());
+}
+
+function isAssignedTo(i, who) {
+  const people = [...(i.assignees || []), ...(i.assignee ? [i.assignee] : [])];
+  const name = who.username?.toLowerCase();
+  return people.some(
+    (a) =>
+      (who.id !== undefined && a?.id !== undefined && String(a.id) === String(who.id)) ||
+      (name && [a?.username, a?.login].some((u) => u && u.toLowerCase() === name))
+  );
+}
+
+// Campos enxutos de uma issue (GitLab; GitHub com os nomes equivalentes).
+function summarizeIssue(i) {
+  const assignees = [...(i.assignees || []), ...(i.assignee && !(i.assignees || []).length ? [i.assignee] : [])];
+  return clean({
+    iid: i.iid ?? i.number,
+    title: i.title,
+    state: i.state,
+    labels: labelNames(i),
+    assignees: assignees.map((a) => a?.username ?? a?.login).filter(Boolean),
+    author: i.author?.username ?? i.user?.login,
+    web_url: i.web_url ?? i.html_url,
+    updated_at: i.updated_at,
+    task_completion_status: i.task_completion_status,
+  });
+}
+
+// Identifica o usuário logado no GitLab. O /user do DevHub não expõe o id do
+// GitLab, então usa-o se um dia vier e, senão, o dono dos projetos pessoais.
+let gitlabMeCache;
+async function gitlabMe(p) {
+  if (p === "github") {
+    throw new Error('assignee "me" só funciona no GitLab; no GitHub informe o seu login.');
+  }
+  if (gitlabMeCache) return gitlabMeCache;
+  const user = await request("GET", "/user");
+  const id = user?.gitlab_id;
+  const username = user?.gitlab_username;
+  if (id || username) return (gitlabMeCache = clean({ id, username }));
+
+  const owned = listOf(await request("GET", "/projects", { query: { type: "owned" } })) || [];
+  for (const proj of owned) {
+    if (proj.owner?.id || proj.owner?.username) {
+      return (gitlabMeCache = clean({ id: proj.owner.id, username: proj.owner.username }));
+    }
+  }
+  const personal = owned.find((proj) => proj.namespace?.kind === "user" && proj.namespace?.path);
+  if (personal) return (gitlabMeCache = { username: personal.namespace.path });
+  throw new Error(
+    "Não consegui descobrir seu usuário do GitLab (sem projetos pessoais). Informe o username em assignee/username."
+  );
+}
+
+async function mapLimit(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
 
 tool(
   "devhub_get_issue",

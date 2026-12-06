@@ -29,7 +29,7 @@ Requer Node.js 20 ou mais novo. Para atualizar: `/plugin marketplace update devh
 | --- | --- |
 | `/devhub:resumo` | O que precisa da sua atenção hoje |
 | `/devhub:projetos [filtro]` | Lista seus projetos |
-| `/devhub:issues <projeto> [estado]` | Lista issues (padrão: abertas) |
+| `/devhub:issues [projeto\|minhas] [estado]` | Lista issues (padrão: abertas); sem projeto, as atribuídas a você em todos os projetos |
 | `/devhub:issue <projeto> <nº>` | Resume uma issue, com comentários e MRs/PRs ligados |
 | `/devhub:nova-issue <projeto> <texto>` | Cria uma issue (pede confirmação) |
 | `/devhub:comentar <projeto> <nº> <texto>` | Comenta numa issue (pede confirmação) |
